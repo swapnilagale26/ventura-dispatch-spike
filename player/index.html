@@ -77,6 +77,7 @@
       </label>
       <button data-act="suspend">Write it</button><br>
       <button class="primary" data-act="commit">Commit</button>
+      <button class="primary" data-act="suspend-exit">Suspend &amp; exit</button>
       <button class="primary" data-act="terminate">Finish &amp; exit</button>
     </div>
 
@@ -84,8 +85,8 @@
     <div class="chk">1. Learner ID and name above are real, not blank.</div>
     <div class="chk">2. Every action logs <b>true</b> from the LMS, error <b>0</b>.</div>
     <div class="chk">3. After Finish, the LMS report shows the status, score and time.</div>
-    <div class="chk">4. Relaunch: Entry reads <b>resume</b> and the bookmark comes back.</div>
-    <div class="chk">5. suspend_data at 8000 chars &mdash; note where 1.2 starts failing.</div>
+    <div class="chk">4. Exit with <b>Suspend &amp; exit</b>, relaunch: Entry reads <b>resume</b>, bookmark returns.</div>
+    <div class="chk">5. suspend_data at 8000 chars on 1.2 &mdash; refused locally, nothing sent, value unchanged.</div>
   </div>
 
   <div class="pane">
@@ -110,6 +111,7 @@
   var ready = false;
   var version = qs.get('scormVersion') || '1.2';
   var K = {};                  // key names for this version
+  var lastErr = '0';           // SCORM error register, as GetLastError reports it
 
   var logEl = document.getElementById('log');
   function line(cls, text) {
@@ -140,10 +142,51 @@
     return v;
   }
 
-  function setValue(key, val) {            // local write + async relay
-    model[key] = String(val);
-    line('player', 'SetValue("' + key + '", "' + String(val).substr(0, 50) + '")');
-    call('set', key, String(val));
+  // Limits the real LMS would enforce. Checking them here means the course
+  // gets a synchronous, spec-correct refusal instead of being told "true" and
+  // losing the data later.
+  var LIMITS = {
+    '1.2':  { 'cmi.suspend_data': 4096, 'cmi.core.lesson_location': 255 },
+    '2004': { 'cmi.suspend_data': 64000, 'cmi.location': 1000 }
+  };
+  var STATUS_12 = ['passed','completed','failed','incomplete','browsed','not attempted'];
+
+  function validate(key, val) {
+    var cap = (LIMITS[version] || {})[key];
+    if (cap && val.length > cap) {
+      return { code: version === '2004' ? '407' : '405',
+               why: key + ' is ' + val.length + ' chars, limit is ' + cap };
+    }
+    if (version === '1.2' && key === 'cmi.core.lesson_status' &&
+        STATUS_12.indexOf(val) === -1) {
+      return { code: '405', why: 'not a valid 1.2 lesson_status' };
+    }
+    return null;
+  }
+
+  function setValue(key, val) {
+    val = String(val);
+    lastErr = '0';
+
+    var bad = validate(key, val);
+    if (bad) {                                   // refuse synchronously
+      lastErr = bad.code;
+      line('err', 'SetValue("' + key + '") refused locally -> false, error ' +
+                  bad.code + '  (' + bad.why + ')');
+      return 'false';
+    }
+
+    var prev = model[key];                       // keep it for rollback
+    model[key] = val;
+    line('player', 'SetValue("' + key + '", "' + val.substr(0, 50) + '")');
+
+    call('set', key, val, function (ack) {
+      if (ack.result === 'true') return;
+      if (prev === undefined) delete model[key]; else model[key] = prev;
+      lastErr = (ack.error && ack.error !== '0') ? ack.error : '101';
+      line('err', 'LMS refused ' + key + ' (error ' + lastErr + ') - local value rolled back');
+      paint();
+    });
     return 'true';
   }
 
@@ -153,13 +196,13 @@
   var shim12 = { LMSInitialize: function () { return 'true'; },
                  LMSFinish: function () { call('terminate'); return 'true'; },
                  LMSGetValue: getValue, LMSSetValue: setValue, LMSCommit: commit,
-                 LMSGetLastError: function () { return '0'; },
+                 LMSGetLastError: function () { return lastErr; },
                  LMSGetErrorString: function () { return ''; },
                  LMSGetDiagnostic: function () { return ''; } };
   var shim2004 = { Initialize: function () { return 'true'; },
                    Terminate: function () { call('terminate'); return 'true'; },
                    GetValue: getValue, SetValue: setValue, Commit: commit,
-                   GetLastError: function () { return '0'; },
+                   GetLastError: function () { return lastErr; },
                    GetErrorString: function () { return ''; },
                    GetDiagnostic: function () { return ''; } };
 
@@ -179,11 +222,11 @@
         ? { id:'cmi.learner_id', name:'cmi.learner_name', entry:'cmi.entry',
             status:'cmi.completion_status', success:'cmi.success_status',
             loc:'cmi.location', score:'cmi.score.raw', scaled:'cmi.score.scaled',
-            time:'cmi.session_time', susp:'cmi.suspend_data' }
+            time:'cmi.session_time', susp:'cmi.suspend_data', exit:'cmi.exit' }
         : { id:'cmi.core.student_id', name:'cmi.core.student_name', entry:'cmi.core.entry',
             status:'cmi.core.lesson_status', success:null,
             loc:'cmi.core.lesson_location', score:'cmi.core.score.raw', scaled:null,
-            time:'cmi.core.session_time', susp:'cmi.suspend_data' };
+            time:'cmi.core.session_time', susp:'cmi.suspend_data', exit:'cmi.core.exit' };
 
       window.API = shim12;
       window.API_1484_11 = shim2004;
@@ -268,11 +311,18 @@
       setValue(K.susp, s.substr(0, n));
     } else if (act === 'commit') {
       commit();
-    } else if (act === 'terminate') {
+    } else if (act === 'suspend-exit' || act === 'terminate') {
+      // SCORM only reports entry=resume on the next launch if the course said
+      // it was suspending. Without this the LMS records a normal exit and may
+      // discard suspend_data.
+      var suspending = (act === 'suspend-exit');
+      setValue(K.exit, suspending ? 'suspend' : '');
       commit();
       call('terminate', null, null, function () {
-        banner('dead', 'Session finished. Check the LMS report now, then relaunch to test resume.');
-        line('info', 'session terminated');
+        banner('dead', suspending
+          ? 'Suspended. Relaunch now - Entry should read resume.'
+          : 'Session finished. Check the LMS report, then relaunch.');
+        line('info', 'session terminated, exit="' + (suspending ? 'suspend' : '') + '"');
       });
       return;
     }

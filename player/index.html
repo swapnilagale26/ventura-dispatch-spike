@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dispatch Spike - Test Course</title>
+<style>
+  :root{--ink:#18181b;--mut:#71717a;--line:#e4e4e7;--bg:#fafafa;--ok:#15803d;--bad:#b91c1c;--accent:#7f1d1d}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.55 system-ui,Segoe UI,Arial,sans-serif;color:var(--ink);background:var(--bg)}
+  header{padding:16px 20px;border-bottom:1px solid var(--line);background:#fff}
+  h1{margin:0;font-size:16px}
+  .sub{color:var(--mut);font-size:12.5px;margin-top:2px}
+  .wrap{display:grid;grid-template-columns:1fr 1fr;gap:0;min-height:calc(100vh - 62px)}
+  @media(max-width:860px){.wrap{grid-template-columns:1fr}}
+  .pane{padding:18px 20px}
+  .pane+.pane{border-left:1px solid var(--line);background:#fff}
+  @media(max-width:860px){.pane+.pane{border-left:0;border-top:1px solid var(--line)}}
+  h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 10px}
+  .grid{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px;margin-bottom:18px}
+  .grid dt{color:var(--mut)}
+  .grid dd{margin:0;font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+  button{font:inherit;padding:6px 11px;border:1px solid var(--line);background:#fff;border-radius:6px;
+         cursor:pointer;margin:0 6px 6px 0}
+  button:hover{border-color:#a1a1aa}
+  button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  input[type=range]{width:150px;vertical-align:middle}
+  #log{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.5;
+       background:#fff;border:1px solid var(--line);border-radius:6px;padding:10px;
+       height:340px;overflow:auto;white-space:pre-wrap}
+  .l-player{color:#1d4ed8}.l-lms{color:var(--ok)}.l-err{color:var(--bad)}.l-info{color:var(--mut)}
+  .banner{padding:10px 12px;border-radius:6px;font-size:13px;margin-bottom:14px}
+  .banner.wait{background:#fef9c3;border:1px solid #fde047}
+  .banner.live{background:#dcfce7;border:1px solid #86efac}
+  .banner.dead{background:#fee2e2;border:1px solid #fca5a5}
+  .chk{font-size:13px;margin:3px 0}
+  .chk b{font-family:ui-monospace,Consolas,monospace;font-weight:600}
+  code{background:#f4f4f5;padding:1px 4px;border-radius:3px;font-size:12px}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Dispatch Spike &mdash; test course</h1>
+  <div class="sub">Hosted cross-origin. Every button below drives the real LMS through the launcher bridge.</div>
+</header>
+
+<div class="wrap">
+  <div class="pane">
+    <div id="banner" class="banner wait">Waiting for the launcher handshake&hellip;</div>
+
+    <h2>What the LMS told us</h2>
+    <dl class="grid">
+      <dt>SCORM</dt><dd id="v-version">&mdash;</dd>
+      <dt>Learner ID</dt><dd id="v-id">&mdash;</dd>
+      <dt>Learner name</dt><dd id="v-name">&mdash;</dd>
+      <dt>Entry</dt><dd id="v-entry">&mdash;</dd>
+      <dt>Status</dt><dd id="v-status">&mdash;</dd>
+      <dt>Bookmark</dt><dd id="v-loc">&mdash;</dd>
+      <dt>Suspend size</dt><dd id="v-susp">&mdash;</dd>
+    </dl>
+
+    <h2>Drive the data model</h2>
+    <div id="controls">
+      <button data-act="incomplete">Mark incomplete</button>
+      <button data-act="completed">Mark completed</button>
+      <button data-act="passed">Mark passed</button>
+      <button data-act="failed">Mark failed</button><br>
+      <button data-act="score">Set score 87</button>
+      <button data-act="bookmark">Set bookmark</button>
+      <button data-act="time">Set session time</button>
+      <button data-act="interaction">Record an interaction</button><br>
+      <label style="font-size:13px;color:var(--mut)">suspend_data
+        <input id="susp-size" type="range" min="100" max="8000" step="100" value="500">
+        <span id="susp-label">500</span> chars
+      </label>
+      <button data-act="suspend">Write it</button><br>
+      <button class="primary" data-act="commit">Commit</button>
+      <button class="primary" data-act="terminate">Finish &amp; exit</button>
+    </div>
+
+    <h2 style="margin-top:20px">Pass criteria</h2>
+    <div class="chk">1. Learner ID and name above are real, not blank.</div>
+    <div class="chk">2. Every action logs <b>true</b> from the LMS, error <b>0</b>.</div>
+    <div class="chk">3. After Finish, the LMS report shows the status, score and time.</div>
+    <div class="chk">4. Relaunch: Entry reads <b>resume</b> and the bookmark comes back.</div>
+    <div class="chk">5. suspend_data at 8000 chars &mdash; note where 1.2 starts failing.</div>
+  </div>
+
+  <div class="pane">
+    <h2>Live bridge log</h2>
+    <div id="log"></div>
+    <div style="margin-top:10px">
+      <button id="copy">Copy log</button>
+      <span id="copied" style="color:var(--ok);font-size:12.5px"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var qs = new URLSearchParams(location.search);
+  var parentOrigin = qs.get('parentOrigin') || '*';
+  var model = {};              // local CMI - serves synchronous reads
+  var pending = {};            // id -> callback
+  var seq = 0;
+  var ready = false;
+  var version = qs.get('scormVersion') || '1.2';
+  var K = {};                  // key names for this version
+
+  var logEl = document.getElementById('log');
+  function line(cls, text) {
+    var d = document.createElement('div');
+    d.className = 'l-' + cls;
+    d.textContent = new Date().toISOString().substr(11, 12) + '  ' + text;
+    logEl.appendChild(d);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function banner(cls, text) {
+    var b = document.getElementById('banner');
+    b.className = 'banner ' + cls;
+    b.textContent = text;
+  }
+
+  /* ------------------------------------------------- the bridged SCORM API */
+  function call(op, key, value, cb) {
+    var id = ++seq;
+    if (cb) pending[id] = cb;
+    parent.postMessage({ __dispatch: true, type: 'call', id: id, op: op,
+                         key: key, value: value }, parentOrigin);
+  }
+
+  function getValue(key) {                 // synchronous, from the local model
+    var v = model[key] !== undefined ? String(model[key]) : '';
+    line('player', 'GetValue("' + key + '") -> "' + v.substr(0, 50) + '"');
+    return v;
+  }
+
+  function setValue(key, val) {            // local write + async relay
+    model[key] = String(val);
+    line('player', 'SetValue("' + key + '", "' + String(val).substr(0, 50) + '")');
+    call('set', key, String(val));
+    return 'true';
+  }
+
+  function commit() { line('player', 'Commit()'); call('commit'); return 'true'; }
+
+  // Installed so a real Storyline/Rise course would find it unchanged.
+  var shim12 = { LMSInitialize: function () { return 'true'; },
+                 LMSFinish: function () { call('terminate'); return 'true'; },
+                 LMSGetValue: getValue, LMSSetValue: setValue, LMSCommit: commit,
+                 LMSGetLastError: function () { return '0'; },
+                 LMSGetErrorString: function () { return ''; },
+                 LMSGetDiagnostic: function () { return ''; } };
+  var shim2004 = { Initialize: function () { return 'true'; },
+                   Terminate: function () { call('terminate'); return 'true'; },
+                   GetValue: getValue, SetValue: setValue, Commit: commit,
+                   GetLastError: function () { return '0'; },
+                   GetErrorString: function () { return ''; },
+                   GetDiagnostic: function () { return ''; } };
+
+  /* ------------------------------------------------------ message handling */
+  window.addEventListener('message', function (ev) {
+    if (parentOrigin !== '*' && ev.origin !== parentOrigin) return;
+    var m = ev.data;
+    if (!m || m.__dispatch !== true) return;
+
+    if (m.type === 'init') {
+      var h = m.handshake || {};
+      version = h.version || version;
+      model = {};
+      Object.keys(h.cmi || {}).forEach(function (k) { model[k] = h.cmi[k]; });
+
+      K = version === '2004'
+        ? { id:'cmi.learner_id', name:'cmi.learner_name', entry:'cmi.entry',
+            status:'cmi.completion_status', success:'cmi.success_status',
+            loc:'cmi.location', score:'cmi.score.raw', scaled:'cmi.score.scaled',
+            time:'cmi.session_time', susp:'cmi.suspend_data' }
+        : { id:'cmi.core.student_id', name:'cmi.core.student_name', entry:'cmi.core.entry',
+            status:'cmi.core.lesson_status', success:null,
+            loc:'cmi.core.lesson_location', score:'cmi.core.score.raw', scaled:null,
+            time:'cmi.core.session_time', susp:'cmi.suspend_data' };
+
+      window.API = shim12;
+      window.API_1484_11 = shim2004;
+
+      ready = true;
+      banner('live', 'Bridge live - SCORM ' + version + '. The LMS is responding.');
+      line('info', 'handshake received, ' + Object.keys(model).length + ' cmi values seeded');
+      paint();
+      return;
+    }
+
+    if (m.type === 'ack') {
+      var tag = (m.error && m.error !== '0') ? 'err' : 'lms';
+      line(tag, 'LMS ack #' + m.id + ' -> ' + m.result +
+                (m.error && m.error !== '0' ? '   ERROR ' + m.error : ''));
+      if (pending[m.id]) { pending[m.id](m); delete pending[m.id]; }
+      return;
+    }
+
+    if (m.type === 'log') {
+      var r = m.row;
+      if (r.dir === 'lms' || r.dir === 'err') {
+        line(r.dir, 'launcher: ' + r.msg + (r.detail && typeof r.detail !== 'object'
+             ? ' -> ' + r.detail : ''));
+      }
+      return;
+    }
+  }, false);
+
+  function paint() {
+    document.getElementById('v-version').textContent = version;
+    document.getElementById('v-id').textContent    = model[K.id] || '(blank)';
+    document.getElementById('v-name').textContent  = model[K.name] || '(blank)';
+    document.getElementById('v-entry').textContent = model[K.entry] || '(blank)';
+    document.getElementById('v-status').textContent= model[K.status] || '(blank)';
+    document.getElementById('v-loc').textContent   = model[K.loc] || '(blank)';
+    document.getElementById('v-susp').textContent  = (model[K.susp] || '').length + ' chars';
+  }
+
+  /* ------------------------------------------------------------- controls */
+  var sizeEl = document.getElementById('susp-size');
+  sizeEl.addEventListener('input', function () {
+    document.getElementById('susp-label').textContent = sizeEl.value;
+  });
+
+  document.getElementById('controls').addEventListener('click', function (e) {
+    var act = e.target.getAttribute('data-act');
+    if (!act) return;
+    if (!ready) { line('err', 'bridge is not live yet'); return; }
+
+    if (act === 'incomplete' || act === 'completed') {
+      setValue(K.status, act);
+    } else if (act === 'passed' || act === 'failed') {
+      if (version === '2004') { setValue(K.status, 'completed'); setValue(K.success, act); }
+      else { setValue(K.status, act); }
+    } else if (act === 'score') {
+      setValue(K.score, '87');
+      setValue(version === '2004' ? 'cmi.score.max' : 'cmi.core.score.max', '100');
+      setValue(version === '2004' ? 'cmi.score.min' : 'cmi.core.score.min', '0');
+      if (K.scaled) setValue(K.scaled, '0.87');
+    } else if (act === 'bookmark') {
+      setValue(K.loc, 'screen-07');
+    } else if (act === 'time') {
+      setValue(K.time, version === '2004' ? 'PT4M11S' : '00:04:11');
+    } else if (act === 'interaction') {
+      var p = 'cmi.interactions.0.';
+      setValue(p + 'id', 'Q1');
+      setValue(p + 'type', 'choice');
+      if (version === '2004') {
+        setValue(p + 'learner_response', 'b');
+        setValue(p + 'result', 'correct');
+        setValue(p + 'timestamp', new Date().toISOString().replace(/\.\d+Z$/, ''));
+      } else {
+        setValue(p + 'student_response', 'b');
+        setValue(p + 'result', 'correct');
+        setValue(p + 'time', new Date().toISOString().substr(11, 8));
+      }
+    } else if (act === 'suspend') {
+      var n = parseInt(sizeEl.value, 10);
+      var s = '', chunk = 'abcdefghij';
+      while (s.length < n) s += chunk;
+      setValue(K.susp, s.substr(0, n));
+    } else if (act === 'commit') {
+      commit();
+    } else if (act === 'terminate') {
+      commit();
+      call('terminate', null, null, function () {
+        banner('dead', 'Session finished. Check the LMS report now, then relaunch to test resume.');
+        line('info', 'session terminated');
+      });
+      return;
+    }
+    paint();
+  });
+
+  document.getElementById('copy').addEventListener('click', function () {
+    var t = Array.prototype.map.call(logEl.children, function (d) { return d.textContent; }).join('\n');
+    (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () {
+      document.getElementById('copied').textContent = 'copied';
+      setTimeout(function () { document.getElementById('copied').textContent = ''; }, 1500);
+    }).catch(function () {
+      document.getElementById('copied').textContent = 'select the log and copy manually';
+    });
+  });
+
+  /* --------------------------------------------------------------- start  */
+  line('info', 'player loaded, telling the launcher we are listening');
+  parent.postMessage({ __dispatch: true, type: 'ready' }, parentOrigin);
+
+  setTimeout(function () {
+    if (!ready) {
+      banner('dead', 'No handshake from the launcher. See the test plan, step 6.');
+      line('err', 'no handshake after 12s');
+    }
+  }, 12000);
+})();
+</script>
+</body>
+</html>

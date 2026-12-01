@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Course</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#fff;
+            font:14px/1.5 system-ui,Segoe UI,Arial,sans-serif}
+  #course{border:0;width:100%;height:100%;display:block}
+  #gate{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+        flex-direction:column;gap:10px;color:#3f3f46;text-align:center;padding:32px}
+  #gate h1{font-size:16px;margin:0;color:#18181b}
+  #gate p{margin:0;max-width:440px;font-size:13px}
+  .err{color:#991b1b}
+  #dbg{position:fixed;right:0;bottom:0;width:430px;height:45%;background:#fff;
+       border-left:1px solid #d4d4d8;border-top:1px solid #d4d4d8;display:none;
+       flex-direction:column;z-index:9999;box-shadow:-2px -2px 12px rgba(0,0,0,.08)}
+  #dbg.on{display:flex}
+  #dbg h2{margin:0;padding:7px 10px;font-size:11px;text-transform:uppercase;
+          letter-spacing:.06em;color:#71717a;border-bottom:1px solid #e4e4e7;
+          display:flex;justify-content:space-between;align-items:center}
+  #dbg h2 span{font-family:ui-monospace,Consolas,monospace;text-transform:none;letter-spacing:0}
+  #dbglog{flex:1;overflow:auto;font-family:ui-monospace,Consolas,monospace;
+          font-size:11px;line-height:1.45;padding:8px 10px;white-space:pre-wrap}
+  .d-get{color:#52525b}.d-set{color:#1d4ed8}.d-lms{color:#15803d}.d-err{color:#b91c1c}
+  .d-info{color:#a1a1aa}
+  #dbgbtn{position:fixed;right:8px;bottom:8px;z-index:10000;font:12px system-ui;
+          padding:4px 9px;border:1px solid #d4d4d8;background:#fff;border-radius:5px;
+          cursor:pointer;opacity:.75}
+  #dbgbtn:hover{opacity:1}
+</style>
+</head>
+<body>
+
+<div id="gate">
+  <h1>Loading&hellip;</h1>
+  <p>Connecting to your learning platform.</p>
+</div>
+
+<button id="dbgbtn">bridge log</button>
+<div id="dbg">
+  <h2>Bridge log <span id="counts">0 get / 0 set</span></h2>
+  <div id="dbglog"></div>
+</div>
+
+<script>
+/* ---------------------------------------------------------------------------
+ * Dispatch wrapper - hosts a REAL published course (Storyline, Rise, Captivate)
+ *
+ * Difference from the test player: the course is a black box that looks for the
+ * SCORM API itself. So this page installs window.API / window.API_1484_11 and
+ * only then creates the course iframe, same-origin, so the course's own driver
+ * walks up one level and finds our shim.
+ *
+ * The gate matters. A real course calls LMSInitialize and reads a dozen values
+ * in its first few milliseconds. If the course loaded before the launcher's
+ * handshake arrived, every one of those reads would return empty and the course
+ * would believe it was a brand new attempt. So nothing loads until the data
+ * model is seeded.
+ * ------------------------------------------------------------------------- */
+(function () {
+  'use strict';
+
+  var qs = new URLSearchParams(location.search);
+  var parentOrigin = qs.get('parentOrigin') || '*';
+  var version = qs.get('scormVersion') || '1.2';
+
+  // Where the published course sits, relative to this page.
+  // Storyline/Captivate: index_lms.html   Rise: index.html
+  var COURSE = qs.get('course') || '../course/index_lms.html';
+
+  var model = {}, pending = {}, seq = 0, ready = false, lastErr = '0';
+  var nGet = 0, nSet = 0;
+
+  var logEl = document.getElementById('dbglog');
+  var gate = document.getElementById('gate');
+
+  function line(cls, text) {
+    var d = document.createElement('div');
+    d.className = 'd-' + cls;
+    d.textContent = new Date().toISOString().substr(11, 12) + ' ' + text;
+    logEl.appendChild(d);
+    if (logEl.childNodes.length > 600) logEl.removeChild(logEl.firstChild);
+    logEl.scrollTop = logEl.scrollHeight;
+    document.getElementById('counts').textContent = nGet + ' get / ' + nSet + ' set';
+  }
+  document.getElementById('dbgbtn').onclick = function () {
+    document.getElementById('dbg').classList.toggle('on');
+  };
+
+  function fail(title, detail) {
+    gate.style.display = 'flex';
+    gate.innerHTML = '<h1 class="err">' + title + '</h1><p>' +
+                     String(detail || '').replace(/</g, '&lt;') + '</p>';
+    line('err', title + ' - ' + detail);
+  }
+
+  function call(op, key, value, cb) {
+    var id = ++seq;
+    if (cb) pending[id] = cb;
+    parent.postMessage({ __dispatch: true, type: 'call', id: id, op: op,
+                         key: key, value: value }, parentOrigin);
+  }
+
+  var LIMITS = { '1.2':  { 'cmi.suspend_data': 4096, 'cmi.core.lesson_location': 255 },
+                 '2004': { 'cmi.suspend_data': 64000, 'cmi.location': 1000 } };
+
+  function validate(key, val) {
+    var cap = (LIMITS[version] || {})[key];
+    if (cap && val.length > cap) {
+      return { code: version === '2004' ? '407' : '405',
+               why: key + ' is ' + val.length + ' chars, limit ' + cap };
+    }
+    return null;
+  }
+
+  function getValue(key) {
+    nGet++;
+    lastErr = '0';
+    var v = model[key] !== undefined ? String(model[key]) : '';
+    line('get', 'GetValue(' + key + ') -> "' + v.substr(0, 40) + (v.length > 40 ? '…' : '') + '"');
+    return v;
+  }
+
+  function setValue(key, val) {
+    nSet++;
+    val = String(val);
+    lastErr = '0';
+    var bad = validate(key, val);
+    if (bad) {
+      lastErr = bad.code;
+      line('err', 'SetValue(' + key + ') REFUSED, error ' + bad.code + ' (' + bad.why + ')');
+      return 'false';
+    }
+    var prev = model[key];
+    model[key] = val;
+    line('set', 'SetValue(' + key + ', "' + val.substr(0, 40) + (val.length > 40 ? '…' : '') + '")');
+    call('set', key, val, function (ack) {
+      if (ack.result === 'true') return;
+      if (prev === undefined) delete model[key]; else model[key] = prev;
+      lastErr = (ack.error && ack.error !== '0') ? ack.error : '101';
+      line('err', 'LMS refused ' + key + ' (error ' + lastErr + ') - rolled back');
+    });
+    return 'true';
+  }
+
+  function commit()    { line('info', 'Commit()');   call('commit');    return 'true'; }
+  function terminate() { line('info', 'Terminate()'); call('terminate'); return 'true'; }
+
+  var shim12 = {
+    LMSInitialize: function () { line('info', 'LMSInitialize() -> true'); return 'true'; },
+    LMSFinish: terminate, LMSGetValue: getValue, LMSSetValue: setValue, LMSCommit: commit,
+    LMSGetLastError: function () { return lastErr; },
+    LMSGetErrorString: function (c) { return 'error ' + c; },
+    LMSGetDiagnostic: function (c) { return 'error ' + c; }
+  };
+  var shim2004 = {
+    Initialize: function () { line('info', 'Initialize() -> true'); return 'true'; },
+    Terminate: terminate, GetValue: getValue, SetValue: setValue, Commit: commit,
+    GetLastError: function () { return lastErr; },
+    GetErrorString: function (c) { return 'error ' + c; },
+    GetDiagnostic: function (c) { return 'error ' + c; }
+  };
+
+  window.addEventListener('message', function (ev) {
+    if (parentOrigin !== '*' && ev.origin !== parentOrigin) return;
+    var m = ev.data;
+    if (!m || m.__dispatch !== true) return;
+
+    if (m.type === 'init' && !ready) {
+      var h = m.handshake || {};
+      version = h.version || version;
+      Object.keys(h.cmi || {}).forEach(function (k) { model[k] = h.cmi[k]; });
+
+      window.API = shim12;              // both installed; the course picks one
+      window.API_1484_11 = shim2004;
+      ready = true;
+      line('info', 'handshake ok, SCORM ' + version + ', ' +
+                   Object.keys(model).length + ' values seeded - loading the course');
+
+      var f = document.createElement('iframe');
+      f.id = 'course';
+      f.allow = 'autoplay; fullscreen; microphone; camera';
+      f.src = COURSE;
+      f.onload  = function () { gate.style.display = 'none'; line('info', 'course loaded'); };
+      f.onerror = function () { fail('The course would not load', COURSE); };
+      document.body.appendChild(f);
+
+      setTimeout(function () {
+        if (nGet === 0 && nSet === 0) {
+          line('err', 'the course has made no SCORM calls after 20s - ' +
+                      'it may not have found the API');
+        }
+      }, 20000);
+      return;
+    }
+
+    if (m.type === 'ack') {
+      if (m.error && m.error !== '0') line('err', 'LMS ack #' + m.id + ' error ' + m.error);
+      else line('lms', 'LMS ack #' + m.id + ' -> ' + m.result);
+      if (pending[m.id]) { pending[m.id](m); delete pending[m.id]; }
+      return;
+    }
+  }, false);
+
+  line('info', 'wrapper loaded, waiting for the launcher');
+  parent.postMessage({ __dispatch: true, type: 'ready' }, parentOrigin);
+
+  setTimeout(function () {
+    if (!ready) fail('No response from the learning platform',
+                     'The launcher did not send the session data. Open this course from ' +
+                     'your LMS rather than directly.');
+  }, 15000);
+})();
+</script>
+</body>
+</html>
